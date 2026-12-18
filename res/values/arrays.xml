@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.motorola.motosecurecore</item>
+        <item>com.android.systemui</item>
+    </string-array>
+    <string name="app_name">Moto AppLock Enhancer</string>
+</resources>
