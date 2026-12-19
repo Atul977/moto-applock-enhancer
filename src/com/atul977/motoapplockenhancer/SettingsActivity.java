@@ -111,9 +111,9 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureSystemBars();
         config = AppLockConfig.loadLocal(this);
         buildUi();
+        configureSystemBars();
         loadAppsAndLockState();
     }
 
@@ -130,17 +130,21 @@ public final class SettingsActivity extends Activity {
     }
 
     private void configureSystemBars() {
-        Window window = getWindow();
-        if (window == null) {
-            return;
-        }
-        window.setDecorFitsSystemWindows(false);
-        WindowInsetsController controller = window.getInsetsController();
-        if (controller != null) {
-            controller.setSystemBarsAppearance(
-                    0,
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        try {
+            Window window = getWindow();
+            if (window == null) {
+                return;
+            }
+            window.setDecorFitsSystemWindows(false);
+            window.getDecorView(); // ensure DecorView exists before getInsetsController()
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsAppearance(
+                        0,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
