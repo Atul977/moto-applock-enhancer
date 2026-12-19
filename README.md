@@ -9,8 +9,9 @@ Xposed module for **Motorola Hello UI (Android 15–17)** that enhances Motorola
    - Allows toggling launchable system apps such as **Google Photos, Chrome, Play Store, Files, Messages, Dialer**, etc., while still keeping `uid == 1000` system-core packages, keyboards, non-launchable services, and Moto Secure itself safely excluded.
 
 2. **Hide Locked App Notification Contents (`com.android.systemui`)**
-   - Automatically redacts notifications from apps protected by Moto App Lock whenever the app currently requires unlock (`!isUnlockAppLock(userId, pkg)`): hides message text, sender name, conversation avatar/profile photo, and strips app-supplied `Notification.publicVersion` overrides so SystemUI renders `"Contents hidden"` with only the app icon and app name.
-   - Syncs live with Motorola's `IActivityManager` App Lock state callbacks (`registerAppLockState`): unlocking the app reveals notifications normally while unlocked, and locking the screen / re-locking the app re-hides existing notifications immediately.
+   - Automatically redacts notifications from apps protected by Moto App Lock whenever the app currently requires unlock (`!isUnlockAppLock(userId, pkg)`): hides message text, sender name, conversation avatar/profile photo, and replaces any app-supplied `Notification.publicVersion` override with a full-height `"Sensitive content"` / `"Tap to open"` card (HyperOS/ColorOS style).
+   - Preserves swipe-to-dismiss and Clear All when the device is unlocked by leaving `mSensitiveHiddenInGeneral` untouched.
+   - Hides the expand chevron on redacted cards while locked and syncs live with Motorola's `IActivityManager` App Lock state callbacks (`registerAppLockState`).
 
 ## Module Scope (Vector / LSPosed)
 

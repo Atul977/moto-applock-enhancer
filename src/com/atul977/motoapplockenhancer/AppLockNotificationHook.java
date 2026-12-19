@@ -3,13 +3,18 @@ package com.atul977.motoapplockenhancer;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.graphics.drawable.Icon;
+import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,11 +28,23 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * Redacts notification contents (sender name, message text, messenger profile photo,
  * and custom app publicVersion layouts) for Moto App Lock protected apps while they remain locked,
- * and updates live notifications immediately when unlocked or re-locked.
+ * renders a normal-height "Sensitive content / Tap to open" card matching HyperOS/ColorOS style,
+ * keeps notifications dismissible when the device is unlocked, and updates live notifications
+ * immediately when unlocked or re-locked.
  */
 public final class AppLockNotificationHook {
     private static final int REDACTION_TYPE_NONE = 0;
     private static final int REDACTION_TYPE_PUBLIC = 1;
+
+    private static final String SENSITIVE_TITLE = "Sensitive content";
+    private static final String SENSITIVE_TEXT = "Tap to open";
+    private static final String EXTRA_APP_INFO = "android.appInfo";
+    private static final String EXTRA_SUBST_NAME = "android.substName";
+    private static final String EXTRA_SHOW_WHEN = "android.showWhen";
+    private static final String EXTRA_SHOW_CHRONOMETER = "android.showChronometer";
+    private static final String EXTRA_CHRONOMETER_COUNT_DOWN = "android.chronometerCountDown";
+
+    private static final Notification NO_PUBLIC_VERSION = new Notification();
 
     private static final String NLUM_CLASS =
             "com.android.systemui.statusbar.NotificationLockscreenUserManagerImpl";
@@ -52,7 +69,8 @@ public final class AppLockNotificationHook {
 
     private static final ThreadLocal<Integer> STRIP_PUBLIC_DEPTH =
             ThreadLocal.withInitial(() -> 0);
-    private static final ThreadLocal<Notification> SAVED_PUBLIC_VERSION = new ThreadLocal<>();
+    private static final ThreadLocal<Deque<Notification>> SAVED_PUBLIC_VERSIONS =
+            ThreadLocal.withInitial(ArrayDeque::new);
 
     private static final AppLockStateTracker TRACKER =
             new AppLockStateTracker(AppLockNotificationHook::refreshAllNotifications);
@@ -164,7 +182,9 @@ public final class AppLockNotificationHook {
                         trackRow(param.thisObject);
                         if (isRowLocked(param.thisObject)) {
                             param.args[0] = Boolean.TRUE;
-                            param.args[1] = Boolean.TRUE;
+                            // Leave param.args[1] (mSensitiveHiddenInGeneral) untouched!
+                            // ExpandableNotificationRow.canViewBeDismissed() returns false when
+                            // (shouldShowPublic() && mSensitiveHiddenInGeneral) is true.
                             FORCED_ROWS.put(param.thisObject, Boolean.TRUE);
                         }
                     }
@@ -254,46 +274,126 @@ public final class AppLockNotificationHook {
                 "makePublicContentView",
                 boolean.class,
                 new XC_MethodHook() {
+                    private final ThreadLocal<Boolean> replacedStackMarker =
+                            ThreadLocal.withInitial(() -> Boolean.FALSE);
+
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        boolean strip = STRIP_PUBLIC_DEPTH.get() > 0;
-                        if (!strip) {
-                            try {
-                                Object ctxObj = XposedHelpers.getObjectField(param.thisObject, "mContext");
-                                if (ctxObj instanceof Context) {
-                                    Context builderCtx = (Context) ctxObj;
-                                    strip = TRACKER.shouldRedactPackage(
-                                            builderCtx.getPackageName(),
-                                            AppLockStateTracker.extractContextUserId(builderCtx));
-                                }
-                            } catch (Throwable ignored) {
+                        replacedStackMarker.set(Boolean.FALSE);
+                        Context builderCtx = null;
+                        try {
+                            Object ctxObj = XposedHelpers.getObjectField(param.thisObject, "mContext");
+                            if (ctxObj instanceof Context) {
+                                builderCtx = (Context) ctxObj;
                             }
+                        } catch (Throwable ignored) {
                         }
-                        if (!strip) {
+
+                        boolean redact = STRIP_PUBLIC_DEPTH.get() > 0;
+                        if (!redact && builderCtx != null) {
+                            redact = TRACKER.shouldRedactPackage(
+                                    builderCtx.getPackageName(),
+                                    AppLockStateTracker.extractContextUserId(builderCtx));
+                        }
+                        if (!redact) {
                             return;
                         }
+
                         Notification n = (Notification) XposedHelpers.getObjectField(param.thisObject, "mN");
-                        if (n != null && n.publicVersion != null) {
-                            SAVED_PUBLIC_VERSION.set(n.publicVersion);
-                            // Strip app-supplied publicVersion so Android's generic
-                            // "Contents hidden" header without sender/avatar is generated instead.
-                            n.publicVersion = null;
+                        if (n == null) {
+                            return;
                         }
+                        Notification synthetic = buildSensitivePublicNotification(builderCtx, n);
+                        if (synthetic == null) {
+                            return;
+                        }
+                        SAVED_PUBLIC_VERSIONS.get().push(
+                                n.publicVersion != null ? n.publicVersion : NO_PUBLIC_VERSION);
+                        // Supply a synthetic publicVersion so Notification.Builder renders a full
+                        // VIEW_TYPE_NORMAL card ("Sensitive content" / "Tap to open") instead of
+                        // the slim VIEW_TYPE_PUBLIC header-only pill or any app-supplied preview.
+                        n.publicVersion = synthetic;
+                        replacedStackMarker.set(Boolean.TRUE);
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Notification saved = SAVED_PUBLIC_VERSION.get();
-                        if (saved == null) {
+                        if (!Boolean.TRUE.equals(replacedStackMarker.get())) {
                             return;
                         }
-                        SAVED_PUBLIC_VERSION.remove();
+                        replacedStackMarker.set(Boolean.FALSE);
+                        Deque<Notification> stack = SAVED_PUBLIC_VERSIONS.get();
+                        if (stack.isEmpty()) {
+                            return;
+                        }
+                        Notification saved = stack.pop();
                         Notification n = (Notification) XposedHelpers.getObjectField(param.thisObject, "mN");
                         if (n != null) {
-                            n.publicVersion = saved;
+                            n.publicVersion = (saved == NO_PUBLIC_VERSION) ? null : saved;
                         }
                     }
                 });
+    }
+
+    private static Notification buildSensitivePublicNotification(Context builderCtx, Notification orig) {
+        try {
+            Context ctx = builderCtx != null ? builderCtx : sysUiContextRef.get();
+            if (ctx == null) {
+                return null;
+            }
+            String channelId = orig.getChannelId();
+            if (channelId == null || channelId.isEmpty()) {
+                channelId = "moto_applock_sensitive";
+            }
+            Notification.Builder b = new Notification.Builder(ctx, channelId);
+            Icon smallIcon = orig.getSmallIcon();
+            if (smallIcon != null) {
+                b.setSmallIcon(smallIcon);
+            } else if (orig.icon != 0) {
+                b.setSmallIcon(orig.icon);
+            } else {
+                b.setSmallIcon(android.R.drawable.ic_lock_lock);
+            }
+            b.setColor(orig.color);
+            if (orig.when > 0L) {
+                b.setWhen(orig.when);
+                b.setShowWhen(true);
+            } else {
+                b.setShowWhen(false);
+            }
+            b.setContentTitle(SENSITIVE_TITLE);
+            b.setContentText(SENSITIVE_TEXT);
+
+            Notification pub = b.build();
+            Bundle extras = pub.extras != null ? new Bundle(pub.extras) : new Bundle();
+            ApplicationInfo appInfo = null;
+            if (orig.extras != null) {
+                try {
+                    appInfo = orig.extras.getParcelable(EXTRA_APP_INFO, ApplicationInfo.class);
+                } catch (Throwable ignored) {
+                }
+                String substName = orig.extras.getString(EXTRA_SUBST_NAME);
+                if (substName != null && !substName.isEmpty()) {
+                    extras.putString(EXTRA_SUBST_NAME, substName);
+                }
+            }
+            if (appInfo == null && builderCtx != null) {
+                appInfo = builderCtx.getApplicationInfo();
+            }
+            if (appInfo != null) {
+                extras.putParcelable(EXTRA_APP_INFO, appInfo);
+            }
+            extras.putBoolean(EXTRA_SHOW_WHEN, orig.when > 0L);
+            extras.putBoolean(EXTRA_SHOW_CHRONOMETER, false);
+            extras.putBoolean(EXTRA_CHRONOMETER_COUNT_DOWN, false);
+            extras.putCharSequence(Notification.EXTRA_TITLE, SENSITIVE_TITLE);
+            extras.putCharSequence(Notification.EXTRA_TEXT, SENSITIVE_TEXT);
+            pub.extras = extras;
+            return pub;
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + ": failed to build sensitive public card: " + t.getMessage());
+            return null;
+        }
     }
 
     private static void captureContext(Context ctx) {
@@ -400,7 +500,9 @@ public final class AppLockNotificationHook {
             Object row = XposedHelpers.getObjectField(entry, "row");
             if (row != null) {
                 trackRow(row);
-                XposedHelpers.callMethod(row, "setSensitive", true, true);
+                boolean keepHiddenInGeneral = readSensitiveHiddenInGeneral(row);
+                XposedHelpers.callMethod(row, "setSensitive", true, keepHiddenInGeneral);
+                setPublicExpanderVisible(row, false);
                 FORCED_ROWS.put(row, Boolean.TRUE);
             }
 
@@ -454,13 +556,16 @@ public final class AppLockNotificationHook {
                 boolean locked = isRowLocked(row);
                 if (locked) {
                     FORCED_ROWS.put(row, Boolean.TRUE);
-                    XposedHelpers.callMethod(row, "setSensitive", true, true);
+                    boolean keepHiddenInGeneral = readSensitiveHiddenInGeneral(row);
+                    XposedHelpers.callMethod(row, "setSensitive", true, keepHiddenInGeneral);
                     XposedHelpers.callMethod(row, "setHideSensitive", true, false, 0L, 0L);
                     XposedHelpers.callMethod(row, "setHideSensitiveForIntrinsicHeight", true);
+                    setPublicExpanderVisible(row, false);
                 } else if (Boolean.TRUE.equals(FORCED_ROWS.remove(row)) && !keyguardLocked) {
                     XposedHelpers.callMethod(row, "setSensitive", false, false);
                     XposedHelpers.callMethod(row, "setHideSensitive", false, false, 0L, 0L);
                     XposedHelpers.callMethod(row, "setHideSensitiveForIntrinsicHeight", false);
+                    setPublicExpanderVisible(row, true);
                 }
             } catch (Throwable ignored) {
             }
@@ -480,6 +585,28 @@ public final class AppLockNotificationHook {
                 XposedHelpers.callMethod(scc, "invalidateList", "MotoAppLockChanged");
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static boolean readSensitiveHiddenInGeneral(Object row) {
+        try {
+            return XposedHelpers.getBooleanField(row, "mSensitiveHiddenInGeneral");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void setPublicExpanderVisible(Object row, boolean visible) {
+        try {
+            boolean current = XposedHelpers.getBooleanField(row, "mShowPublicExpander");
+            if (current != visible) {
+                XposedHelpers.setBooleanField(row, "mShowPublicExpander", visible);
+                Object publicLayout = XposedHelpers.getObjectField(row, "mPublicLayout");
+                if (publicLayout != null) {
+                    XposedHelpers.callMethod(publicLayout, "updateExpandButtonsDuringLayout", visible, false);
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
