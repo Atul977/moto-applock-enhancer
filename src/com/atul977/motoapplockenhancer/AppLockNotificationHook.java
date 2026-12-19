@@ -4,12 +4,23 @@ import android.app.KeyguardManager;
 import android.app.Notification;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
+import android.text.TextUtils;
+import android.text.format.DateUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
@@ -30,13 +41,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * Redacts notification contents for Moto App Lock protected apps while they remain locked,
- * renders a roomy HyperOS/ColorOS-style card ("Sensitive content" / "Tap to open" by default),
- * keeps notifications dismissible when unlocked, and updates live notifications immediately
- * when unlocked, re-locked, or when settings change.
+ * renders a self-contained HyperOS/ColorOS-style card ("Sensitive content" / "Tap to open" by
+ * default) with proper vertical height and centered alignment, keeps notifications dismissible
+ * when unlocked, and updates live notifications immediately on lock/unlock/settings changes.
  */
 public final class AppLockNotificationHook {
     private static final int REDACTION_TYPE_NONE = 0;
     private static final int REDACTION_TYPE_PUBLIC = 1;
+
+    private static final String CARD_OVERLAY_TAG = "moto_applock_sensitive_card";
 
     private static final String EXTRA_APP_INFO = "android.appInfo";
     private static final String EXTRA_SUBST_NAME = "android.substName";
@@ -68,9 +81,9 @@ public final class AppLockNotificationHook {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static final Map<Object, Boolean> FORCED_ROWS =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<View, OrigViewMetrics> ORIG_METRICS =
+    private static final Map<View, Integer> ORIG_ROOT_HEIGHT =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<View, OrigTextMetrics> ORIG_TEXT_METRICS =
+    private static final Map<View, Integer> ORIG_CHILD_VISIBILITY =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     private static final ThreadLocal<Integer> STRIP_PUBLIC_DEPTH =
@@ -80,38 +93,6 @@ public final class AppLockNotificationHook {
 
     private static final AppLockStateTracker TRACKER =
             new AppLockStateTracker(AppLockNotificationHook::refreshAllNotifications);
-
-    private static final class OrigViewMetrics {
-        final int minHeight;
-        final int padLeft;
-        final int padTop;
-        final int padRight;
-        final int padBottom;
-
-        OrigViewMetrics(View v) {
-            this.minHeight = v.getMinimumHeight();
-            this.padLeft = v.getPaddingLeft();
-            this.padTop = v.getPaddingTop();
-            this.padRight = v.getPaddingRight();
-            this.padBottom = v.getPaddingBottom();
-        }
-    }
-
-    private static final class OrigTextMetrics {
-        final float textSizePx;
-        final int padLeft;
-        final int padTop;
-        final int padRight;
-        final int padBottom;
-
-        OrigTextMetrics(TextView tv) {
-            this.textSizePx = tv.getTextSize();
-            this.padLeft = tv.getPaddingLeft();
-            this.padTop = tv.getPaddingTop();
-            this.padRight = tv.getPaddingRight();
-            this.padBottom = tv.getPaddingBottom();
-        }
-    }
 
     private AppLockNotificationHook() {}
 
@@ -222,7 +203,7 @@ public final class AppLockNotificationHook {
                         trackRow(param.thisObject);
                         if (isRowLocked(param.thisObject)) {
                             param.args[0] = Boolean.TRUE;
-                            // Leave param.args[1] (mSensitiveHiddenInGeneral) untouched so
+                            // Keep param.args[1] (mSensitiveHiddenInGeneral) untouched so
                             // ExpandableNotificationRow.canViewBeDismissed() stays true when unlocked.
                             FORCED_ROWS.put(param.thisObject, Boolean.TRUE);
                         }
@@ -273,6 +254,56 @@ public final class AppLockNotificationHook {
                         }
                     }
                 });
+
+        // Crucial: ExpandableNotificationRow.getIntrinsicHeightDefault() delegates to
+        // getMinHeight(false) when (mSensitive && mHideSensitiveForIntrinsicHeight).
+        // Returning our configured card height here ensures the shade card bounds match our overlay.
+        XposedHelpers.findAndHookMethod(
+                cls,
+                "getMinHeight",
+                boolean.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!(param.thisObject instanceof View)) {
+                            return;
+                        }
+                        if (!isRowLocked(param.thisObject)) {
+                            return;
+                        }
+                        Object res = param.getResult();
+                        if (!(res instanceof Integer)) {
+                            return;
+                        }
+                        int target = targetCardHeightPx((View) param.thisObject, TRACKER.getConfig());
+                        if (target > (Integer) res) {
+                            param.setResult(target);
+                        }
+                    }
+                });
+
+        XposedHelpers.findAndHookMethod(
+                cls,
+                "getIntrinsicHeightDefault",
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!(param.thisObject instanceof View)) {
+                            return;
+                        }
+                        if (!isRowLocked(param.thisObject)) {
+                            return;
+                        }
+                        Object res = param.getResult();
+                        if (!(res instanceof Integer)) {
+                            return;
+                        }
+                        int target = targetCardHeightPx((View) param.thisObject, TRACKER.getConfig());
+                        if (target > (Integer) res) {
+                            param.setResult(target);
+                        }
+                    }
+                });
     }
 
     private static void hookNotificationContentView(ClassLoader cl) {
@@ -305,8 +336,7 @@ public final class AppLockNotificationHook {
                                 return;
                             }
                             trackRow(row);
-                            boolean locked = isRowLocked(row);
-                            applyCardSpacing(child, locked, row);
+                            updateCardOverlay(child, isRowLocked(row), row);
                         } catch (Throwable ignored) {
                         }
                     }
@@ -480,141 +510,304 @@ public final class AppLockNotificationHook {
         }
     }
 
-    private static void applyCardSpacing(View root, boolean locked, Object row) {
-        if (root == null) {
+    private static int targetCardHeightPx(View refView, AppLockConfig cfg) {
+        float dpHeight;
+        switch (cfg.notifHeightMode) {
+            case AppLockConfig.NOTIF_SIZE_COMPACT:
+                dpHeight = 72f;
+                break;
+            case AppLockConfig.NOTIF_SIZE_SPACIOUS:
+                dpHeight = 96f;
+                break;
+            case AppLockConfig.NOTIF_SIZE_NORMAL:
+            default:
+                dpHeight = 84f;
+                break;
+        }
+        return dp(refView, dpHeight);
+    }
+
+    private static void updateCardOverlay(View child, boolean locked, Object row) {
+        if (!(child instanceof ViewGroup)) {
             return;
         }
-        AppLockConfig cfg = TRACKER.getConfig();
-        int sizeMode = cfg.notifHeightMode;
-        if (!locked || sizeMode == AppLockConfig.NOTIF_SIZE_COMPACT) {
-            boolean restored = restoreOriginalStyle(root);
-            if (restored && row != null) {
-                try {
-                    root.requestLayout();
-                    XposedHelpers.callMethod(row, "notifyHeightChanged", "MotoAppLockSize", false);
-                } catch (Throwable ignored) {
-                }
+        ViewGroup root = (ViewGroup) child;
+        View existing = root.findViewWithTag(CARD_OVERLAY_TAG);
+
+        if (!locked) {
+            if (existing != null) {
+                root.removeView(existing);
+            }
+            restoreOriginalChildren(root);
+            Integer origH = ORIG_ROOT_HEIGHT.remove(root);
+            if (origH != null && root.getLayoutParams() != null) {
+                root.getLayoutParams().height = origH;
+                root.requestLayout();
+                notifyRowHeightChanged(row);
             }
             return;
         }
 
-        OrigViewMetrics origRoot = ORIG_METRICS.get(root);
-        if (origRoot == null) {
-            origRoot = new OrigViewMetrics(root);
-            ORIG_METRICS.put(root, origRoot);
+        AppLockConfig cfg = TRACKER.getConfig();
+        int targetH = targetCardHeightPx(root, cfg);
+        boolean isDark = (root.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+
+        int primaryColor = findSampleTextColor(root, true,
+                isDark ? Color.parseColor("#F1F3F6") : Color.parseColor("#1A1C1E"));
+        int secondaryColor = findSampleTextColor(root, false,
+                isDark ? Color.parseColor("#B0B7C3") : Color.parseColor("#5F6368"));
+
+        // Save original root height once and expand container to match getMinHeight/getIntrinsicHeight
+        ViewGroup.LayoutParams lp = root.getLayoutParams();
+        if (lp != null) {
+            if (!ORIG_ROOT_HEIGHT.containsKey(root)) {
+                ORIG_ROOT_HEIGHT.put(root, lp.height);
+            }
+            if (lp.height != targetH) {
+                lp.height = targetH;
+                root.setLayoutParams(lp);
+            }
+        }
+        root.setMinimumHeight(targetH);
+
+        // Hide original template children cleanly without removing them (keeps wrapper IDs valid)
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            if (c == existing || CARD_OVERLAY_TAG.equals(c.getTag())) {
+                continue;
+            }
+            if (!ORIG_CHILD_VISIBILITY.containsKey(c)) {
+                ORIG_CHILD_VISIBILITY.put(c, c.getVisibility());
+            }
+            if (c.getVisibility() != View.INVISIBLE) {
+                c.setVisibility(View.INVISIBLE);
+            }
         }
 
-        float density = root.getResources().getDisplayMetrics().density;
-        int minHeightDp;
-        int vertPadDp;
+        // Resolve crisp app icon & time text
+        StatusBarNotification sbn = getRowSbn(row);
+        Drawable appIcon = resolveAppIcon(root, sbn);
+        String timeStr = formatTime(sbn);
+
         float titleSp;
-        float textSp;
-        int titleGapDp;
-        int textTopGapDp;
-
-        if (sizeMode == AppLockConfig.NOTIF_SIZE_SPACIOUS) {
-            minHeightDp = 98;
-            vertPadDp = 18;
-            titleSp = 16.5f;
-            textSp = 14f;
-            titleGapDp = 6;
-            textTopGapDp = 2;
-        } else {
-            // NOTIF_SIZE_NORMAL: balanced, roomy height matching HyperOS/ColorOS cards
-            minHeightDp = 84;
-            vertPadDp = 13;
-            titleSp = 15.5f;
-            textSp = 13.5f;
-            titleGapDp = 5;
-            textTopGapDp = 2;
+        float subSp;
+        float timeSp;
+        int gapDp;
+        int iconDp;
+        switch (cfg.notifHeightMode) {
+            case AppLockConfig.NOTIF_SIZE_COMPACT:
+                titleSp = 14.5f;
+                subSp = 12.5f;
+                timeSp = 12f;
+                gapDp = 3;
+                iconDp = 36;
+                break;
+            case AppLockConfig.NOTIF_SIZE_SPACIOUS:
+                titleSp = 16.5f;
+                subSp = 14f;
+                timeSp = 12.5f;
+                gapDp = 6;
+                iconDp = 42;
+                break;
+            case AppLockConfig.NOTIF_SIZE_NORMAL:
+            default:
+                titleSp = 15.5f;
+                subSp = 13.5f;
+                timeSp = 12.5f;
+                gapDp = 4;
+                iconDp = 40;
+                break;
         }
 
-        int targetMinH = Math.max(origRoot.minHeight, Math.round(minHeightDp * density));
-        int targetPadV = Math.max(Math.round(vertPadDp * density), Math.max(origRoot.padTop, origRoot.padBottom));
-        root.setMinimumHeight(targetMinH);
-        root.setPadding(origRoot.padLeft, targetPadV, origRoot.padRight, targetPadV);
+        if (existing != null) {
+            root.removeView(existing);
+        }
 
-        styleTextNodes(root, cfg.notifTitle, cfg.notifSubtitle, titleSp, textSp,
-                Math.round(titleGapDp * density), Math.round(textTopGapDp * density));
+        Context ctx = root.getContext();
+        LinearLayout card = new LinearLayout(ctx);
+        card.setTag(CARD_OVERLAY_TAG);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(root, 16), dp(root, 8), dp(root, 16), dp(root, 8));
+        card.setClickable(false);
+        card.setFocusable(false);
 
-        if (row != null) {
+        ImageView iconView = new ImageView(ctx);
+        iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        if (appIcon != null) {
+            iconView.setImageDrawable(appIcon);
+        } else {
+            iconView.setImageResource(android.R.drawable.ic_lock_lock);
+        }
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                dp(root, iconDp), dp(root, iconDp));
+        iconLp.rightMargin = dp(root, 14);
+        card.addView(iconView, iconLp);
+
+        LinearLayout textCol = new LinearLayout(ctx);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout topRow = new LinearLayout(ctx);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        textCol.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView titleTv = new TextView(ctx);
+        titleTv.setText(cfg.notifTitle);
+        titleTv.setTextColor(primaryColor);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp);
+        titleTv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        topRow.addView(titleTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (!timeStr.isEmpty()) {
+            TextView timeTv = new TextView(ctx);
+            timeTv.setText("  •  " + timeStr);
+            timeTv.setTextColor(secondaryColor);
+            timeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, timeSp);
+            timeTv.setSingleLine(true);
+            topRow.addView(timeTv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        if (cfg.notifSubtitle != null && !cfg.notifSubtitle.isEmpty()) {
+            TextView subTv = new TextView(ctx);
+            subTv.setText(cfg.notifSubtitle);
+            subTv.setTextColor(secondaryColor);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, subSp);
+            subTv.setSingleLine(true);
+            subTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            subLp.topMargin = dp(root, gapDp);
+            textCol.addView(subTv, subLp);
+        }
+
+        ViewGroup.LayoutParams overlayLp;
+        if (root instanceof FrameLayout) {
+            FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, targetH);
+            flp.gravity = Gravity.CENTER_VERTICAL;
+            overlayLp = flp;
+        } else {
+            overlayLp = new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, targetH);
+        }
+        root.addView(card, overlayLp);
+        root.requestLayout();
+        notifyRowHeightChanged(row);
+    }
+
+    private static void restoreOriginalChildren(ViewGroup root) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            Integer origVis = ORIG_CHILD_VISIBILITY.remove(c);
+            if (origVis != null) {
+                c.setVisibility(origVis);
+            }
+        }
+    }
+
+    private static Drawable resolveAppIcon(ViewGroup root, StatusBarNotification sbn) {
+        // Prefer the actual app launcher icon so WhatsApp/Telegram keep their crisp full-color badge
+        if (sbn != null) {
             try {
-                root.requestLayout();
-                XposedHelpers.callMethod(row, "notifyHeightChanged", "MotoAppLockSize", false);
+                Context sysCtx = sysUiContextRef.get() != null ? sysUiContextRef.get() : root.getContext();
+                PackageManager pm = sysCtx.getPackageManager();
+                return pm.getApplicationIcon(sbn.getPackageName());
             } catch (Throwable ignored) {
             }
         }
+        // Fallback: reuse the notification's own icon ImageView drawable
+        try {
+            View iv = root.findViewById(android.R.id.icon);
+            if (iv instanceof ImageView && ((ImageView) iv).getDrawable() != null) {
+                return ((ImageView) iv).getDrawable();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
-    private static void styleTextNodes(
-            View view,
-            String titleStr,
-            String subtitleStr,
-            float titleSp,
-            float textSp,
-            int titleGapPx,
-            int textTopGapPx) {
-        if (view instanceof TextView) {
-            TextView tv = (TextView) view;
-            CharSequence cs = tv.getText();
-            String s = cs != null ? cs.toString() : "";
-            int id = tv.getId();
-            boolean isTitle = id == android.R.id.title || (!titleStr.isEmpty() && s.startsWith(titleStr));
-            boolean isSubtitle = !isTitle && subtitleStr != null && !subtitleStr.isEmpty()
-                    && s.equals(subtitleStr);
-            if (isTitle || isSubtitle) {
-                OrigTextMetrics om = ORIG_TEXT_METRICS.get(tv);
-                if (om == null) {
-                    om = new OrigTextMetrics(tv);
-                    ORIG_TEXT_METRICS.put(tv, om);
+    private static String formatTime(StatusBarNotification sbn) {
+        if (sbn == null || sbn.getNotification() == null) {
+            return "";
+        }
+        long when = sbn.getNotification().when;
+        if (when <= 0L) {
+            when = sbn.getPostTime();
+        }
+        if (when <= 0L) {
+            return "";
+        }
+        long now = System.currentTimeMillis();
+        if (Math.abs(now - when) < 60_000L) {
+            return "Now";
+        }
+        try {
+            return DateUtils.getRelativeTimeSpanString(
+                    when, now, DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE).toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static int findSampleTextColor(View view, boolean isTitle, int fallback) {
+        try {
+            if (isTitle) {
+                View v = view.findViewById(android.R.id.title);
+                if (v instanceof TextView) {
+                    return ((TextView) v).getCurrentTextColor();
                 }
-                if (isTitle) {
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp);
-                    tv.setPadding(om.padLeft, om.padTop, om.padRight, Math.max(om.padBottom, titleGapPx));
-                } else {
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
-                    tv.setPadding(om.padLeft, Math.max(om.padTop, textTopGapPx), om.padRight, om.padBottom);
+            } else {
+                TextView found = findFirstSecondaryText(view);
+                if (found != null) {
+                    return found.getCurrentTextColor();
                 }
             }
-            return;
+        } catch (Throwable ignored) {
         }
-        if (view instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) view;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                styleTextNodes(vg.getChildAt(i), titleStr, subtitleStr, titleSp, textSp, titleGapPx, textTopGapPx);
-            }
-        }
+        return fallback;
     }
 
-    private static boolean restoreOriginalStyle(View root) {
-        boolean changed = false;
-        OrigViewMetrics om = ORIG_METRICS.remove(root);
-        if (om != null) {
-            root.setMinimumHeight(om.minHeight);
-            root.setPadding(om.padLeft, om.padTop, om.padRight, om.padBottom);
-            changed = true;
-        }
-        changed |= restoreTextNodes(root);
-        return changed;
-    }
-
-    private static boolean restoreTextNodes(View view) {
-        boolean changed = false;
+    private static TextView findFirstSecondaryText(View view) {
         if (view instanceof TextView) {
             TextView tv = (TextView) view;
-            OrigTextMetrics om = ORIG_TEXT_METRICS.remove(tv);
-            if (om != null) {
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, om.textSizePx);
-                tv.setPadding(om.padLeft, om.padTop, om.padRight, om.padBottom);
-                changed = true;
+            if (tv.getId() != android.R.id.title && tv.getText() != null && tv.getText().length() > 0) {
+                return tv;
             }
         } else if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                changed |= restoreTextNodes(vg.getChildAt(i));
+                TextView r = findFirstSecondaryText(vg.getChildAt(i));
+                if (r != null) {
+                    return r;
+                }
             }
         }
-        return changed;
+        return null;
+    }
+
+    private static void notifyRowHeightChanged(Object row) {
+        if (row == null) {
+            return;
+        }
+        try {
+            XposedHelpers.callMethod(row, "notifyHeightChanged", "MotoAppLockSize", false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int dp(View v, float dp) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, v.getResources().getDisplayMetrics()));
     }
 
     private static void captureContext(Context ctx) {
@@ -757,7 +950,7 @@ public final class AppLockNotificationHook {
             }
             Object childObj = XposedHelpers.getObjectField(publicLayout, "mContractedChild");
             if (childObj instanceof View) {
-                applyCardSpacing((View) childObj, locked, row);
+                updateCardOverlay((View) childObj, locked, row);
             }
         } catch (Throwable ignored) {
         }

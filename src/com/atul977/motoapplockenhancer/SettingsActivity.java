@@ -4,13 +4,13 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
 import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -27,6 +27,9 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -48,7 +51,7 @@ import java.util.concurrent.Executors;
 
 /**
  * ColorOS-inspired companion settings UI for Moto AppLock Enhancer.
- * Uses pure Android framework widgets so no external UI dependencies are required.
+ * Properly handles Android 15/16/17 edge-to-edge WindowInsets with pure framework views.
  */
 public final class SettingsActivity extends Activity {
     private static final String AM_DESCRIPTOR = "android.app.IActivityManager";
@@ -58,6 +61,7 @@ public final class SettingsActivity extends Activity {
     private static final int COLOR_BG = Color.parseColor("#101216");
     private static final int COLOR_CARD = Color.parseColor("#1C1F26");
     private static final int COLOR_CARD_ALT = Color.parseColor("#252933");
+    private static final int COLOR_PREVIEW_BG = Color.parseColor("#262A34");
     private static final int COLOR_ACCENT = Color.parseColor("#4F8BFF");
     private static final int COLOR_TEXT = Color.parseColor("#F1F3F6");
     private static final int COLOR_MUTED = Color.parseColor("#9AA1AE");
@@ -85,6 +89,10 @@ public final class SettingsActivity extends Activity {
     private TextView chipLocked;
     private TextView chipAll;
     private LinearLayout appsContainer;
+    private LinearLayout previewCardBox;
+    private TextView previewTitle;
+    private TextView previewSubtitle;
+    private ImageView previewIcon;
 
     private static final class AppEntry {
         final String pkg;
@@ -103,6 +111,7 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        configureSystemBars();
         config = AppLockConfig.loadLocal(this);
         buildUi();
         loadAppsAndLockState();
@@ -120,15 +129,45 @@ public final class SettingsActivity extends Activity {
         super.onDestroy();
     }
 
+    private void configureSystemBars() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        window.setDecorFitsSystemWindows(false);
+        WindowInsetsController controller = window.getInsetsController();
+        if (controller != null) {
+            controller.setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
+    }
+
     private void buildUi() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(COLOR_BG);
+
+        // Safe-area inset wrapper so nothing ever draws under the status bar or gesture bar
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(COLOR_BG);
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(22), dp(16), dp(28));
+        root.setPadding(dp(16), dp(14), dp(16), dp(28));
         scroll.addView(root);
+
+        outer.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, 0);
+            root.setPadding(dp(16), dp(14), dp(16), dp(28) + bars.bottom);
+            return insets;
+        });
 
         // Header
         LinearLayout header = new LinearLayout(this);
@@ -136,6 +175,7 @@ public final class SettingsActivity extends Activity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.topMargin = dp(6);
         headerLp.bottomMargin = dp(18);
         root.addView(header, headerLp);
 
@@ -143,12 +183,13 @@ public final class SettingsActivity extends Activity {
         titleCol.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams titleColLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleColLp.rightMargin = dp(12);
         header.addView(titleCol, titleColLp);
 
         TextView title = new TextView(this);
         title.setText("App Lock");
         title.setTextColor(COLOR_TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         title.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         titleCol.addView(title);
 
@@ -156,7 +197,7 @@ public final class SettingsActivity extends Activity {
         statusSubtitle.setText("Loading Moto App Lock state...");
         statusSubtitle.setTextColor(COLOR_MUTED);
         statusSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        statusSubtitle.setPadding(0, dp(2), 0, 0);
+        statusSubtitle.setPadding(0, dp(3), 0, 0);
         titleCol.addView(statusSubtitle);
 
         TextView motoBtn = new TextView(this);
@@ -164,8 +205,8 @@ public final class SettingsActivity extends Activity {
         motoBtn.setTextColor(Color.WHITE);
         motoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         motoBtn.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        motoBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
-        motoBtn.setBackground(roundRect(COLOR_ACCENT, dp(20)));
+        motoBtn.setPadding(dp(15), dp(10), dp(15), dp(10));
+        motoBtn.setBackground(roundRect(COLOR_ACCENT, dp(22)));
         motoBtn.setOnClickListener(v -> openMotoAppLock());
         header.addView(motoBtn);
 
@@ -177,26 +218,79 @@ public final class SettingsActivity extends Activity {
         relockValue = new TextView(this);
         behaviorCard.addView(valueRow(
                 "Relock apps",
-                "Control when locked apps ask for password or fingerprint again",
+                "When locked apps ask for password or fingerprint again",
                 AppLockConfig.relockModeLabel(config.relockMode),
                 relockValue,
                 this::showRelockDialog));
 
-        // Notification Privacy Card
+        // Notification Privacy Card + Live Preview
         root.addView(sectionHeader("NOTIFICATION PRIVACY"));
+        LinearLayout previewWrap = new LinearLayout(this);
+        previewWrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams pwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pwLp.bottomMargin = dp(10);
+        root.addView(previewWrap, pwLp);
+
+        previewCardBox = new LinearLayout(this);
+        previewCardBox.setOrientation(LinearLayout.HORIZONTAL);
+        previewCardBox.setGravity(Gravity.CENTER_VERTICAL);
+        previewCardBox.setBackground(roundRect(COLOR_PREVIEW_BG, dp(22)));
+        previewCardBox.setPadding(dp(16), dp(8), dp(16), dp(8));
+        previewWrap.addView(previewCardBox);
+
+        previewIcon = new ImageView(this);
+        previewIcon.setImageResource(android.R.drawable.ic_lock_lock);
+        previewIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams piLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        piLp.rightMargin = dp(14);
+        previewCardBox.addView(previewIcon, piLp);
+
+        LinearLayout pTextCol = new LinearLayout(this);
+        pTextCol.setOrientation(LinearLayout.VERTICAL);
+        pTextCol.setGravity(Gravity.CENTER_VERTICAL);
+        previewCardBox.addView(pTextCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout pTopRow = new LinearLayout(this);
+        pTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        pTopRow.setGravity(Gravity.CENTER_VERTICAL);
+        pTextCol.addView(pTopRow);
+
+        previewTitle = new TextView(this);
+        previewTitle.setTextColor(COLOR_TEXT);
+        previewTitle.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        previewTitle.setSingleLine(true);
+        previewTitle.setEllipsize(TextUtils.TruncateAt.END);
+        pTopRow.addView(previewTitle);
+
+        TextView pTime = new TextView(this);
+        pTime.setText("  •  Now");
+        pTime.setTextColor(COLOR_MUTED);
+        pTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pTime.setSingleLine(true);
+        pTopRow.addView(pTime);
+
+        previewSubtitle = new TextView(this);
+        previewSubtitle.setTextColor(COLOR_MUTED);
+        previewSubtitle.setSingleLine(true);
+        previewSubtitle.setEllipsize(TextUtils.TruncateAt.END);
+        pTextCol.addView(previewSubtitle);
+        updateNotificationPreview();
+
         LinearLayout notifCard = cardContainer();
         root.addView(notifCard);
 
         notifCard.addView(switchRow(
                 "Hide notification content",
-                "Mask message text, sender, and avatars while the app is locked",
+                "Mask message text, sender, and avatars while locked",
                 config.hideNotifications,
                 checked -> saveBoolean(AppLockConfig.KEY_HIDE_NOTIFICATIONS, checked)));
         notifCard.addView(divider());
 
         notifCard.addView(switchRow(
                 "Hide expand arrow",
-                "Remove the chevron button on redacted notification cards",
+                "Remove the chevron button on masked notification cards",
                 config.notifHideExpander,
                 checked -> saveBoolean(AppLockConfig.KEY_NOTIF_HIDE_EXPANDER, checked)));
         notifCard.addView(divider());
@@ -204,7 +298,7 @@ public final class SettingsActivity extends Activity {
         notifSizeValue = new TextView(this);
         notifCard.addView(valueRow(
                 "Notification card size",
-                "Adjust vertical height and spacing of masked notifications",
+                "Adjust card height and spacing between lines",
                 AppLockConfig.notifSizeLabel(config.notifHeightMode),
                 notifSizeValue,
                 this::showNotifSizeDialog));
@@ -213,7 +307,7 @@ public final class SettingsActivity extends Activity {
         notifTextValue = new TextView(this);
         notifCard.addView(valueRow(
                 "Notification text",
-                "Customize the title and hint shown on locked notifications",
+                "Customize title and subtitle shown while locked",
                 formatNotifTextSummary(),
                 notifTextValue,
                 this::showNotifTextDialog));
@@ -226,7 +320,7 @@ public final class SettingsActivity extends Activity {
         recentsValue = new TextView(this);
         recentsCard.addView(valueRow(
                 "Recents preview",
-                "Hide or blur locked app thumbnails in Motorola Launcher",
+                "Hide or blur locked app thumbnails in Launcher",
                 AppLockConfig.recentsModeLabel(config.recentsMode),
                 recentsValue,
                 this::showRecentsDialog));
@@ -238,7 +332,7 @@ public final class SettingsActivity extends Activity {
 
         listOptsCard.addView(switchRow(
                 "Show system apps in Moto Secure",
-                "Allow locking Photos, Play Store, Files, Chrome, Messages, etc.",
+                "Allow locking Photos, Play Store, Files, Chrome, Messages",
                 config.showSystemApps,
                 checked -> saveBoolean(AppLockConfig.KEY_SHOW_SYSTEM_APPS, checked)));
 
@@ -304,14 +398,79 @@ public final class SettingsActivity extends Activity {
         TextView footNote = new TextView(this);
         footNote.setText(
                 "Zero system_server hooks • Changes apply live.\n"
-                        + "Make sure Moto AppLock Enhancer is enabled for SystemUI, MotoSecureCore, and Launcher3 in Vector/LSPosed.");
+                        + "Enable scope for SystemUI, MotoSecureCore, and Launcher3 in Vector/LSPosed.");
         footNote.setTextColor(COLOR_MUTED);
         footNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         footNote.setLineSpacing(dp(2), 1.0f);
-        footNote.setPadding(dp(4), dp(14), dp(4), dp(4));
+        footNote.setPadding(dp(6), dp(14), dp(6), dp(4));
         root.addView(footNote);
 
-        setContentView(scroll);
+        outer.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(outer);
+    }
+
+    private void updateNotificationPreview() {
+        if (previewCardBox == null) {
+            return;
+        }
+        int heightDp;
+        float titleSp;
+        float subSp;
+        int gapDp;
+        int iconDp;
+        switch (config.notifHeightMode) {
+            case AppLockConfig.NOTIF_SIZE_COMPACT:
+                heightDp = 72;
+                titleSp = 14.5f;
+                subSp = 12.5f;
+                gapDp = 3;
+                iconDp = 36;
+                break;
+            case AppLockConfig.NOTIF_SIZE_SPACIOUS:
+                heightDp = 96;
+                titleSp = 16.5f;
+                subSp = 14f;
+                gapDp = 6;
+                iconDp = 42;
+                break;
+            case AppLockConfig.NOTIF_SIZE_NORMAL:
+            default:
+                heightDp = 84;
+                titleSp = 15.5f;
+                subSp = 13.5f;
+                gapDp = 4;
+                iconDp = 40;
+                break;
+        }
+        ViewGroup.LayoutParams lp = previewCardBox.getLayoutParams();
+        if (lp == null) {
+            lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp));
+        } else {
+            lp.height = dp(heightDp);
+        }
+        previewCardBox.setLayoutParams(lp);
+
+        ViewGroup.LayoutParams ilp = previewIcon.getLayoutParams();
+        if (ilp != null) {
+            ilp.width = dp(iconDp);
+            ilp.height = dp(iconDp);
+            previewIcon.setLayoutParams(ilp);
+        }
+
+        previewTitle.setText(config.notifTitle);
+        previewTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp);
+
+        if (config.notifSubtitle != null && !config.notifSubtitle.isEmpty()) {
+            previewSubtitle.setVisibility(View.VISIBLE);
+            previewSubtitle.setText(config.notifSubtitle);
+            previewSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, subSp);
+            LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) previewSubtitle.getLayoutParams();
+            slp.topMargin = dp(gapDp);
+            previewSubtitle.setLayoutParams(slp);
+        } else {
+            previewSubtitle.setVisibility(View.GONE);
+        }
     }
 
     private TextView makeFilterChip(String label) {
@@ -352,15 +511,16 @@ public final class SettingsActivity extends Activity {
 
     private void showNotifSizeDialog() {
         final String[] labels = new String[] {
-                "Compact (default Android height)",
-                "Normal (roomy, recommended)",
-                "Spacious (extra height & text size)"
+                "Compact (72 dp)",
+                "Normal (84 dp, recommended)",
+                "Spacious (96 dp)"
         };
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Notification card size")
                 .setSingleChoiceItems(labels, config.notifHeightMode, (d, which) -> {
                     saveInt(AppLockConfig.KEY_NOTIF_HEIGHT_MODE, which);
                     notifSizeValue.setText(AppLockConfig.notifSizeLabel(which));
+                    updateNotificationPreview();
                     d.dismiss();
                 })
                 .setNegativeButton("Cancel", null)
@@ -419,6 +579,7 @@ public final class SettingsActivity extends Activity {
                     ed.apply();
                     config = AppLockConfig.loadLocal(this);
                     notifTextValue.setText(formatNotifTextSummary());
+                    updateNotificationPreview();
                     broadcastConfigChanged();
                 })
                 .setNeutralButton("Reset", (d, w) -> {
@@ -428,6 +589,7 @@ public final class SettingsActivity extends Activity {
                     ed.apply();
                     config = AppLockConfig.loadLocal(this);
                     notifTextValue.setText(formatNotifTextSummary());
+                    updateNotificationPreview();
                     broadcastConfigChanged();
                 })
                 .setNegativeButton("Cancel", null)
@@ -586,18 +748,20 @@ public final class SettingsActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(11), dp(14), dp(11));
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
 
         ImageView iconView = new ImageView(this);
         iconView.setImageDrawable(entry.icon);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
         iconLp.rightMargin = dp(12);
         row.addView(iconView, iconLp);
 
         LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
-        row.addView(textCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams textColLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textColLp.rightMargin = dp(8);
+        row.addView(textCol, textColLp);
 
         TextView labelView = new TextView(this);
         labelView.setText(entry.label);
@@ -700,7 +864,7 @@ public final class SettingsActivity extends Activity {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         tv.setLetterSpacing(0.06f);
-        tv.setPadding(dp(6), dp(18), dp(6), dp(8));
+        tv.setPadding(dp(6), dp(20), dp(6), dp(8));
         return tv;
     }
 
@@ -730,8 +894,10 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        row.addView(col, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        colLp.rightMargin = dp(10);
+        row.addView(col, colLp);
 
         TextView t = new TextView(this);
         t.setText(title);
@@ -743,7 +909,7 @@ public final class SettingsActivity extends Activity {
         s.setText(subtitle);
         s.setTextColor(COLOR_MUTED);
         s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        s.setPadding(0, dp(2), dp(10), 0);
+        s.setPadding(0, dp(3), 0, 0);
         col.addView(s);
 
         Switch sw = new Switch(this);
@@ -762,37 +928,42 @@ public final class SettingsActivity extends Activity {
             TextView valueTarget,
             Runnable onClick) {
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(dp(16), dp(14), dp(16), dp(14));
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        row.addView(col, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(top, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView t = new TextView(this);
         t.setText(title);
         t.setTextColor(COLOR_TEXT);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        col.addView(t);
+        top.addView(t, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView chevron = new TextView(this);
+        chevron.setText("›");
+        chevron.setTextColor(COLOR_MUTED);
+        chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        chevron.setPadding(dp(8), 0, 0, 0);
+        top.addView(chevron);
 
         TextView s = new TextView(this);
         s.setText(subtitle);
         s.setTextColor(COLOR_MUTED);
         s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        s.setPadding(0, dp(2), dp(10), 0);
-        col.addView(s);
+        s.setPadding(0, dp(3), 0, 0);
+        row.addView(s);
 
         valueTarget.setText(initialValue);
         valueTarget.setTextColor(COLOR_ACCENT);
         valueTarget.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         valueTarget.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        valueTarget.setGravity(Gravity.END);
-        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vLp.leftMargin = dp(8);
-        row.addView(valueTarget, vLp);
+        valueTarget.setPadding(0, dp(6), 0, 0);
+        row.addView(valueTarget);
 
         row.setOnClickListener(v -> onClick.run());
         return row;

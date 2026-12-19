@@ -93,8 +93,12 @@ final class AppLockStateTracker {
     private volatile Binder remoteCallbackBinder;
     private volatile boolean callbackRegistered;
 
-    private volatile String activeLockedPkg;
-    private volatile int activeLockedUserId;
+    private final ExecutorService relockExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "MotoAppLockRelock");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY + 1);
+        return t;
+    });
 
     AppLockStateTracker(Runnable onStateChangedCallback) {
         this.onStateChangedCallback = onStateChangedCallback;
@@ -117,15 +121,21 @@ final class AppLockStateTracker {
         XposedBridge.hookAllMethods(implCls, "onTaskMovedToFront", new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args == null || param.args.length == 0) {
-                    return;
+                ActivityManager.RunningTaskInfo hint = null;
+                if (param.args != null && param.args.length > 0
+                        && param.args[0] instanceof ActivityManager.RunningTaskInfo) {
+                    hint = (ActivityManager.RunningTaskInfo) param.args[0];
                 }
-                if (param.args[0] instanceof ActivityManager.RunningTaskInfo) {
-                    handleTaskMovedToFront((ActivityManager.RunningTaskInfo) param.args[0]);
-                }
+                scheduleForegroundCheck(hint);
             }
         });
-        XposedBridge.log(MainHook.TAG + ": relock task observer hooked");
+        XposedBridge.hookAllMethods(implCls, "onTaskStackChanged", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                scheduleForegroundCheck(null);
+            }
+        });
+        XposedBridge.log(MainHook.TAG + ": relock task observer hooked (movedToFront + stackChanged)");
     }
 
     void ensureInitialized(Context context) {
@@ -205,7 +215,6 @@ final class AppLockStateTracker {
                     String action = intent.getAction();
                     if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                         cancelAllPendingRelocks();
-                        activeLockedPkg = null;
                         unlockStateCache.clear();
                         scheduleFullRefresh();
                     } else if (AppLockConfig.ACTION_CONFIG_CHANGED.equals(action)) {
@@ -252,81 +261,155 @@ final class AppLockStateTracker {
         }
     }
 
-    private void handleTaskMovedToFront(ActivityManager.RunningTaskInfo info) {
-        if (!masterEnabled || info == null) {
+    private void scheduleForegroundCheck(ActivityManager.RunningTaskInfo hint) {
+        if (!masterEnabled) {
             return;
         }
-        String pkg = null;
-        if (info.topActivity != null) {
-            pkg = info.topActivity.getPackageName();
-        } else if (info.baseActivity != null) {
-            pkg = info.baseActivity.getPackageName();
-        }
-        if (pkg == null || pkg.isEmpty()) {
+        long delayMs = config.getRelockDelayMs();
+        if (delayMs < 0L) {
             return;
         }
-        // Ignore Moto's own App Lock prompt & SystemUI overlays during unlock flow.
-        if ("com.motorola.motosecurecore".equals(pkg)
-                || "com.android.systemui".equals(pkg)
-                || "android".equals(pkg)) {
-            return;
-        }
-        int userId = 0;
+        relockExecutor.execute(() -> evaluateForegroundAndRelock(hint, delayMs));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void evaluateForegroundAndRelock(ActivityManager.RunningTaskInfo hint, long delayMs) {
         try {
-            userId = XposedHelpers.getIntField(info, "userId");
-        } catch (Throwable ignored) {
-        }
-        final int normalizedUserId = userId < 0 ? 0 : userId;
+            if (!masterEnabled) {
+                return;
+            }
+            ActivityManager.RunningTaskInfo top = null;
+            Context ctx = appContext;
+            if (ctx != null) {
+                try {
+                    ActivityManager am = ctx.getSystemService(ActivityManager.class);
+                    if (am != null) {
+                        List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+                        if (tasks != null && !tasks.isEmpty()) {
+                            top = tasks.get(0);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (top == null) {
+                top = hint;
+            }
+            if (top == null) {
+                return;
+            }
 
-        String prevPkg = activeLockedPkg;
-        int prevUserId = activeLockedUserId;
+            String topPkg = null;
+            if (top.topActivity != null) {
+                topPkg = top.topActivity.getPackageName();
+            } else if (top.baseActivity != null) {
+                topPkg = top.baseActivity.getPackageName();
+            }
+            if (topPkg == null || topPkg.isEmpty()) {
+                return;
+            }
+            // Do not interfere while Moto's own App Lock prompt or SystemUI overlay is on top.
+            if ("com.motorola.motosecurecore".equals(topPkg)
+                    || "com.android.systemui".equals(topPkg)
+                    || "android".equals(topPkg)) {
+                return;
+            }
+            int topUserId = 0;
+            try {
+                topUserId = XposedHelpers.getIntField(top, "userId");
+            } catch (Throwable ignored) {
+            }
+            final int normTopUserId = topUserId < 0 ? 0 : topUserId;
 
-        if (isLockedPackage(pkg, normalizedUserId)) {
-            cancelPendingRelock(normalizedUserId, pkg);
-            activeLockedPkg = pkg;
-            activeLockedUserId = normalizedUserId;
-        } else {
-            activeLockedPkg = null;
-        }
-
-        if (prevPkg != null && !(prevPkg.equals(pkg) && prevUserId == normalizedUserId)) {
-            scheduleRelockForApp(prevUserId, prevPkg);
+            boolean changed = false;
+            for (ConcurrentHashMap.Entry<Integer, Set<String>> entry : lockedAppsByUser.entrySet()) {
+                Integer uidObj = entry.getKey();
+                Set<String> pkgs = entry.getValue();
+                if (uidObj == null || pkgs == null) {
+                    continue;
+                }
+                int uid = uidObj;
+                for (String pkg : pkgs) {
+                    if (pkg == null) {
+                        continue;
+                    }
+                    String key = cacheKey(uid, pkg);
+                    if (uid == normTopUserId && pkg.equals(topPkg)) {
+                        cancelPendingRelock(uid, pkg);
+                        continue;
+                    }
+                    boolean unlocked = queryIsUnlocked(uid, pkg);
+                    if (!unlocked) {
+                        cancelPendingRelock(uid, pkg);
+                        unlockStateCache.put(key, Boolean.FALSE);
+                        continue;
+                    }
+                    if (delayMs == 0L) {
+                        cancelPendingRelock(uid, pkg);
+                        callLockAppLockByApp(uid, pkg);
+                        unlockStateCache.put(key, Boolean.FALSE);
+                        changed = true;
+                    } else {
+                        ensurePendingRelockTimer(uid, pkg, delayMs);
+                    }
+                }
+            }
+            if (changed) {
+                notifyChangedOnMain();
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + ": relock check failed: " + t.getMessage());
         }
     }
 
-    private void scheduleRelockForApp(int userId, String pkg) {
-        long delayMs = config.getRelockDelayMs();
-        if (delayMs < 0L) {
-            return; // RELOCK_SCREEN_OFF: keep Moto's native behavior
-        }
-        cancelPendingRelock(userId, pkg);
-        if (delayMs == 0L) {
-            bgExecutor.execute(() -> {
-                if (masterEnabled && isLockedPackage(pkg, userId)) {
-                    callLockAppLockByApp(userId, pkg);
-                    unlockStateCache.put(cacheKey(userId, pkg), Boolean.FALSE);
-                    notifyChangedOnMain();
-                }
-            });
-            return;
-        }
+    private void ensurePendingRelockTimer(int userId, String pkg, long delayMs) {
         String key = cacheKey(userId, pkg);
+        if (pendingRelockRunnables.containsKey(key)) {
+            return; // Keep the original countdown running
+        }
         Runnable task = () -> {
             pendingRelockRunnables.remove(key);
-            // Don't re-lock if the user switched back before timer fired.
-            if (pkg.equals(activeLockedPkg) && userId == activeLockedUserId) {
-                return;
-            }
-            bgExecutor.execute(() -> {
-                if (masterEnabled && isLockedPackage(pkg, userId)) {
-                    callLockAppLockByApp(userId, pkg);
-                    unlockStateCache.put(key, Boolean.FALSE);
-                    notifyChangedOnMain();
+            relockExecutor.execute(() -> {
+                if (!masterEnabled || !isLockedPackage(pkg, userId)) {
+                    return;
                 }
+                String currentTop = queryCurrentTopPackage();
+                if (pkg.equals(currentTop)) {
+                    return;
+                }
+                callLockAppLockByApp(userId, pkg);
+                unlockStateCache.put(key, Boolean.FALSE);
+                notifyChangedOnMain();
             });
         };
         pendingRelockRunnables.put(key, task);
         mainHandler.postDelayed(task, delayMs);
+    }
+
+    @SuppressWarnings("deprecation")
+    private String queryCurrentTopPackage() {
+        Context ctx = appContext;
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            ActivityManager am = ctx.getSystemService(ActivityManager.class);
+            if (am == null) {
+                return null;
+            }
+            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+            if (tasks != null && !tasks.isEmpty()) {
+                ActivityManager.RunningTaskInfo top = tasks.get(0);
+                if (top.topActivity != null) {
+                    return top.topActivity.getPackageName();
+                }
+                if (top.baseActivity != null) {
+                    return top.baseActivity.getPackageName();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private void cancelPendingRelock(int userId, String pkg) {
