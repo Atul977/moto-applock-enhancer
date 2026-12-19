@@ -1,6 +1,14 @@
 package com.atul977.motoapplockenhancer;
 
+import android.app.Application;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
+import android.database.ContentObserver;
+import android.os.Handler;
+import android.os.Looper;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -8,57 +16,115 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Removes Moto Secure Core's FLAG_SYSTEM exclusion in AppLockerModelImpl.isManage(ApplicationInfo)
- * so launchable system apps (Google Photos, Chrome, Play Store, Files, etc.) can be toggled
- * in Settings > Security & privacy > Moto Secure > App Lock.
+ * Allows launchable system apps to appear inside Motorola's native App Lock list
+ * when "Show system apps" is enabled in Moto AppLock Enhancer settings.
  */
-public final class AppLockListHook {
-    private static final String MODEL_CLASS = "com.motorola.motosecurecore.model.AppLockerModelImpl";
-    private static final ThreadLocal<Integer> SAVED_FLAGS = new ThreadLocal<>();
+final class AppLockListHook {
+    private static final String MODEL_CLASS =
+            "com.motorola.motosecurecore.model.AppLockerModelImpl";
+
+    private static volatile boolean showSystemApps = true;
+    private static volatile boolean observerInstalled;
 
     private AppLockListHook() {}
 
-    public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
-        Class<?> modelClass = XposedHelpers.findClassIfExists(MODEL_CLASS, lpparam.classLoader);
-        if (modelClass == null) {
+    static void init(XC_LoadPackage.LoadPackageParam lpparam) {
+        Class<?> cls = XposedHelpers.findClassIfExists(MODEL_CLASS, lpparam.classLoader);
+        if (cls == null) {
             XposedBridge.log(MainHook.TAG + ": " + MODEL_CLASS + " not found");
             return;
         }
 
+        hookApplicationInit(lpparam.classLoader);
+
         XposedHelpers.findAndHookMethod(
-                modelClass,
+                cls,
                 "isManage",
                 ApplicationInfo.class,
                 new XC_MethodHook() {
+                    private final ThreadLocal<Integer> savedFlags = new ThreadLocal<>();
+
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        Object arg0 = param.args != null && param.args.length > 0 ? param.args[0] : null;
-                        if (!(arg0 instanceof ApplicationInfo)) {
+                        savedFlags.remove();
+                        if (!showSystemApps) {
                             return;
                         }
-                        ApplicationInfo info = (ApplicationInfo) arg0;
-                        if ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
-                            SAVED_FLAGS.set(info.flags);
-                            // Temporarily mask FLAG_SYSTEM while preserving UID == 1000,
-                            // launcher-only, IME, and self-package safety checks.
-                            info.flags &= ~ApplicationInfo.FLAG_SYSTEM;
+                        if (param.args == null || param.args.length == 0
+                                || !(param.args[0] instanceof ApplicationInfo)) {
+                            return;
+                        }
+                        ApplicationInfo ai = (ApplicationInfo) param.args[0];
+                        if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
+                            savedFlags.set(ai.flags);
+                            ai.flags &= ~ApplicationInfo.FLAG_SYSTEM;
                         }
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Integer origFlags = SAVED_FLAGS.get();
-                        if (origFlags == null) {
+                        Integer orig = savedFlags.get();
+                        if (orig == null) {
                             return;
                         }
-                        SAVED_FLAGS.remove();
-                        Object arg0 = param.args != null && param.args.length > 0 ? param.args[0] : null;
-                        if (arg0 instanceof ApplicationInfo) {
-                            ((ApplicationInfo) arg0).flags = origFlags;
+                        savedFlags.remove();
+                        if (param.args != null && param.args.length > 0
+                                && param.args[0] instanceof ApplicationInfo) {
+                            ((ApplicationInfo) param.args[0]).flags = orig;
                         }
                     }
                 });
 
-        XposedBridge.log(MainHook.TAG + ": hooked AppLockerModelImpl.isManage");
+        XposedBridge.log(MainHook.TAG + ": MotoSecureCore AppLockListHook installed");
+    }
+
+    private static void hookApplicationInit(ClassLoader cl) {
+        XposedHelpers.findAndHookMethod(
+                Application.class,
+                "onCreate",
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (observerInstalled) {
+                            return;
+                        }
+                        if (!(param.thisObject instanceof Context)) {
+                            return;
+                        }
+                        Context ctx = (Context) param.thisObject;
+                        observerInstalled = true;
+                        refreshConfig(ctx);
+                        try {
+                            ctx.getContentResolver().registerContentObserver(
+                                    AppLockConfig.CONFIG_URI,
+                                    false,
+                                    new ContentObserver(new Handler(Looper.getMainLooper())) {
+                                        @Override
+                                        public void onChange(boolean selfChange) {
+                                            refreshConfig(ctx);
+                                        }
+                                    });
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            IntentFilter filter = new IntentFilter(AppLockConfig.ACTION_CONFIG_CHANGED);
+                            ctx.registerReceiver(new BroadcastReceiver() {
+                                @Override
+                                public void onReceive(Context c, Intent intent) {
+                                    refreshConfig(c);
+                                }
+                            }, filter, Context.RECEIVER_EXPORTED);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+    }
+
+    private static void refreshConfig(Context ctx) {
+        try {
+            AppLockConfig cfg = AppLockConfig.loadRemote(ctx);
+            showSystemApps = cfg.showSystemApps;
+        } catch (Throwable ignored) {
+        }
     }
 }

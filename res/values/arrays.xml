@@ -3,6 +3,7 @@
     <string-array name="xposed_scope">
         <item>com.motorola.motosecurecore</item>
         <item>com.android.systemui</item>
+        <item>com.motorola.launcher3</item>
     </string-array>
     <string name="app_name">Moto AppLock Enhancer</string>
 </resources>

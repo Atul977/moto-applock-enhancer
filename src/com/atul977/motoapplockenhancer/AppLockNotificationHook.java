@@ -7,7 +7,10 @@ import android.content.pm.ApplicationInfo;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
+import android.util.TypedValue;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
@@ -26,18 +29,15 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Redacts notification contents (sender name, message text, messenger profile photo,
- * and custom app publicVersion layouts) for Moto App Lock protected apps while they remain locked,
- * renders a normal-height "Sensitive content / Tap to open" card matching HyperOS/ColorOS style,
- * keeps notifications dismissible when the device is unlocked, and updates live notifications
- * immediately when unlocked or re-locked.
+ * Redacts notification contents for Moto App Lock protected apps while they remain locked,
+ * renders a roomy HyperOS/ColorOS-style card ("Sensitive content" / "Tap to open" by default),
+ * keeps notifications dismissible when unlocked, and updates live notifications immediately
+ * when unlocked, re-locked, or when settings change.
  */
 public final class AppLockNotificationHook {
     private static final int REDACTION_TYPE_NONE = 0;
     private static final int REDACTION_TYPE_PUBLIC = 1;
 
-    private static final String SENSITIVE_TITLE = "Sensitive content";
-    private static final String SENSITIVE_TEXT = "Tap to open";
     private static final String EXTRA_APP_INFO = "android.appInfo";
     private static final String EXTRA_SUBST_NAME = "android.substName";
     private static final String EXTRA_SHOW_WHEN = "android.showWhen";
@@ -52,6 +52,8 @@ public final class AppLockNotificationHook {
             "com.android.systemui.statusbar.notification.collection.coordinator.SensitiveContentCoordinatorImpl";
     private static final String ROW_CLASS =
             "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow";
+    private static final String NCV_CLASS =
+            "com.android.systemui.statusbar.notification.row.NotificationContentView";
     private static final String BINDER_COMPANION_CLASS =
             "com.android.systemui.statusbar.notification.row.NotificationRowContentBinderImpl$Companion";
     private static final String NOTIF_ENTRY_CLASS =
@@ -66,6 +68,10 @@ public final class AppLockNotificationHook {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static final Map<Object, Boolean> FORCED_ROWS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<View, OrigViewMetrics> ORIG_METRICS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<View, OrigTextMetrics> ORIG_TEXT_METRICS =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static final ThreadLocal<Integer> STRIP_PUBLIC_DEPTH =
             ThreadLocal.withInitial(() -> 0);
@@ -75,16 +81,50 @@ public final class AppLockNotificationHook {
     private static final AppLockStateTracker TRACKER =
             new AppLockStateTracker(AppLockNotificationHook::refreshAllNotifications);
 
+    private static final class OrigViewMetrics {
+        final int minHeight;
+        final int padLeft;
+        final int padTop;
+        final int padRight;
+        final int padBottom;
+
+        OrigViewMetrics(View v) {
+            this.minHeight = v.getMinimumHeight();
+            this.padLeft = v.getPaddingLeft();
+            this.padTop = v.getPaddingTop();
+            this.padRight = v.getPaddingRight();
+            this.padBottom = v.getPaddingBottom();
+        }
+    }
+
+    private static final class OrigTextMetrics {
+        final float textSizePx;
+        final int padLeft;
+        final int padTop;
+        final int padRight;
+        final int padBottom;
+
+        OrigTextMetrics(TextView tv) {
+            this.textSizePx = tv.getTextSize();
+            this.padLeft = tv.getPaddingLeft();
+            this.padTop = tv.getPaddingTop();
+            this.padRight = tv.getPaddingRight();
+            this.padBottom = tv.getPaddingBottom();
+        }
+    }
+
     private AppLockNotificationHook() {}
 
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         ClassLoader cl = lpparam.classLoader;
+        TRACKER.installTaskListenerHook(cl);
         hookLockscreenUserManager(cl);
         hookSensitiveContentCoordinator(cl);
         hookExpandableNotificationRow(cl);
+        hookNotificationContentView(cl);
         hookContentInflation(cl);
         hookMakePublicContentView();
-        XposedBridge.log(MainHook.TAG + ": SystemUI notification redaction hooks installed");
+        XposedBridge.log(MainHook.TAG + ": SystemUI notification + relock hooks installed");
     }
 
     private static void hookLockscreenUserManager(ClassLoader cl) {
@@ -182,9 +222,8 @@ public final class AppLockNotificationHook {
                         trackRow(param.thisObject);
                         if (isRowLocked(param.thisObject)) {
                             param.args[0] = Boolean.TRUE;
-                            // Leave param.args[1] (mSensitiveHiddenInGeneral) untouched!
-                            // ExpandableNotificationRow.canViewBeDismissed() returns false when
-                            // (shouldShowPublic() && mSensitiveHiddenInGeneral) is true.
+                            // Leave param.args[1] (mSensitiveHiddenInGeneral) untouched so
+                            // ExpandableNotificationRow.canViewBeDismissed() stays true when unlocked.
                             FORCED_ROWS.put(param.thisObject, Boolean.TRUE);
                         }
                     }
@@ -231,6 +270,44 @@ public final class AppLockNotificationHook {
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (!Boolean.TRUE.equals(param.getResult()) && isRowLocked(param.thisObject)) {
                             param.setResult(Boolean.TRUE);
+                        }
+                    }
+                });
+    }
+
+    private static void hookNotificationContentView(ClassLoader cl) {
+        Class<?> cls = XposedHelpers.findClassIfExists(NCV_CLASS, cl);
+        if (cls == null) {
+            XposedBridge.log(MainHook.TAG + ": " + NCV_CLASS + " not found");
+            return;
+        }
+
+        XposedHelpers.findAndHookMethod(
+                cls,
+                "setContractedChild",
+                View.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        View child = param.args != null && param.args.length > 0
+                                && param.args[0] instanceof View ? (View) param.args[0] : null;
+                        if (child == null) {
+                            return;
+                        }
+                        try {
+                            Object row = XposedHelpers.getObjectField(
+                                    param.thisObject, "mContainingNotification");
+                            if (row == null) {
+                                return;
+                            }
+                            Object publicLayout = XposedHelpers.getObjectField(row, "mPublicLayout");
+                            if (publicLayout != param.thisObject) {
+                                return;
+                            }
+                            trackRow(row);
+                            boolean locked = isRowLocked(row);
+                            applyCardSpacing(child, locked, row);
+                        } catch (Throwable ignored) {
                         }
                     }
                 });
@@ -309,9 +386,6 @@ public final class AppLockNotificationHook {
                         }
                         SAVED_PUBLIC_VERSIONS.get().push(
                                 n.publicVersion != null ? n.publicVersion : NO_PUBLIC_VERSION);
-                        // Supply a synthetic publicVersion so Notification.Builder renders a full
-                        // VIEW_TYPE_NORMAL card ("Sensitive content" / "Tap to open") instead of
-                        // the slim VIEW_TYPE_PUBLIC header-only pill or any app-supplied preview.
                         n.publicVersion = synthetic;
                         replacedStackMarker.set(Boolean.TRUE);
                     }
@@ -341,6 +415,10 @@ public final class AppLockNotificationHook {
             if (ctx == null) {
                 return null;
             }
+            AppLockConfig cfg = TRACKER.getConfig();
+            String title = cfg.notifTitle;
+            String subtitle = cfg.notifSubtitle;
+
             String channelId = orig.getChannelId();
             if (channelId == null || channelId.isEmpty()) {
                 channelId = "moto_applock_sensitive";
@@ -361,8 +439,10 @@ public final class AppLockNotificationHook {
             } else {
                 b.setShowWhen(false);
             }
-            b.setContentTitle(SENSITIVE_TITLE);
-            b.setContentText(SENSITIVE_TEXT);
+            b.setContentTitle(title);
+            if (subtitle != null && !subtitle.isEmpty()) {
+                b.setContentText(subtitle);
+            }
 
             Notification pub = b.build();
             Bundle extras = pub.extras != null ? new Bundle(pub.extras) : new Bundle();
@@ -386,8 +466,12 @@ public final class AppLockNotificationHook {
             extras.putBoolean(EXTRA_SHOW_WHEN, orig.when > 0L);
             extras.putBoolean(EXTRA_SHOW_CHRONOMETER, false);
             extras.putBoolean(EXTRA_CHRONOMETER_COUNT_DOWN, false);
-            extras.putCharSequence(Notification.EXTRA_TITLE, SENSITIVE_TITLE);
-            extras.putCharSequence(Notification.EXTRA_TEXT, SENSITIVE_TEXT);
+            extras.putCharSequence(Notification.EXTRA_TITLE, title);
+            if (subtitle != null && !subtitle.isEmpty()) {
+                extras.putCharSequence(Notification.EXTRA_TEXT, subtitle);
+            } else {
+                extras.remove(Notification.EXTRA_TEXT);
+            }
             pub.extras = extras;
             return pub;
         } catch (Throwable t) {
@@ -396,9 +480,147 @@ public final class AppLockNotificationHook {
         }
     }
 
+    private static void applyCardSpacing(View root, boolean locked, Object row) {
+        if (root == null) {
+            return;
+        }
+        AppLockConfig cfg = TRACKER.getConfig();
+        int sizeMode = cfg.notifHeightMode;
+        if (!locked || sizeMode == AppLockConfig.NOTIF_SIZE_COMPACT) {
+            boolean restored = restoreOriginalStyle(root);
+            if (restored && row != null) {
+                try {
+                    root.requestLayout();
+                    XposedHelpers.callMethod(row, "notifyHeightChanged", "MotoAppLockSize", false);
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+
+        OrigViewMetrics origRoot = ORIG_METRICS.get(root);
+        if (origRoot == null) {
+            origRoot = new OrigViewMetrics(root);
+            ORIG_METRICS.put(root, origRoot);
+        }
+
+        float density = root.getResources().getDisplayMetrics().density;
+        int minHeightDp;
+        int vertPadDp;
+        float titleSp;
+        float textSp;
+        int titleGapDp;
+        int textTopGapDp;
+
+        if (sizeMode == AppLockConfig.NOTIF_SIZE_SPACIOUS) {
+            minHeightDp = 98;
+            vertPadDp = 18;
+            titleSp = 16.5f;
+            textSp = 14f;
+            titleGapDp = 6;
+            textTopGapDp = 2;
+        } else {
+            // NOTIF_SIZE_NORMAL: balanced, roomy height matching HyperOS/ColorOS cards
+            minHeightDp = 84;
+            vertPadDp = 13;
+            titleSp = 15.5f;
+            textSp = 13.5f;
+            titleGapDp = 5;
+            textTopGapDp = 2;
+        }
+
+        int targetMinH = Math.max(origRoot.minHeight, Math.round(minHeightDp * density));
+        int targetPadV = Math.max(Math.round(vertPadDp * density), Math.max(origRoot.padTop, origRoot.padBottom));
+        root.setMinimumHeight(targetMinH);
+        root.setPadding(origRoot.padLeft, targetPadV, origRoot.padRight, targetPadV);
+
+        styleTextNodes(root, cfg.notifTitle, cfg.notifSubtitle, titleSp, textSp,
+                Math.round(titleGapDp * density), Math.round(textTopGapDp * density));
+
+        if (row != null) {
+            try {
+                root.requestLayout();
+                XposedHelpers.callMethod(row, "notifyHeightChanged", "MotoAppLockSize", false);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void styleTextNodes(
+            View view,
+            String titleStr,
+            String subtitleStr,
+            float titleSp,
+            float textSp,
+            int titleGapPx,
+            int textTopGapPx) {
+        if (view instanceof TextView) {
+            TextView tv = (TextView) view;
+            CharSequence cs = tv.getText();
+            String s = cs != null ? cs.toString() : "";
+            int id = tv.getId();
+            boolean isTitle = id == android.R.id.title || (!titleStr.isEmpty() && s.startsWith(titleStr));
+            boolean isSubtitle = !isTitle && subtitleStr != null && !subtitleStr.isEmpty()
+                    && s.equals(subtitleStr);
+            if (isTitle || isSubtitle) {
+                OrigTextMetrics om = ORIG_TEXT_METRICS.get(tv);
+                if (om == null) {
+                    om = new OrigTextMetrics(tv);
+                    ORIG_TEXT_METRICS.put(tv, om);
+                }
+                if (isTitle) {
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp);
+                    tv.setPadding(om.padLeft, om.padTop, om.padRight, Math.max(om.padBottom, titleGapPx));
+                } else {
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+                    tv.setPadding(om.padLeft, Math.max(om.padTop, textTopGapPx), om.padRight, om.padBottom);
+                }
+            }
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                styleTextNodes(vg.getChildAt(i), titleStr, subtitleStr, titleSp, textSp, titleGapPx, textTopGapPx);
+            }
+        }
+    }
+
+    private static boolean restoreOriginalStyle(View root) {
+        boolean changed = false;
+        OrigViewMetrics om = ORIG_METRICS.remove(root);
+        if (om != null) {
+            root.setMinimumHeight(om.minHeight);
+            root.setPadding(om.padLeft, om.padTop, om.padRight, om.padBottom);
+            changed = true;
+        }
+        changed |= restoreTextNodes(root);
+        return changed;
+    }
+
+    private static boolean restoreTextNodes(View view) {
+        boolean changed = false;
+        if (view instanceof TextView) {
+            TextView tv = (TextView) view;
+            OrigTextMetrics om = ORIG_TEXT_METRICS.remove(tv);
+            if (om != null) {
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, om.textSizePx);
+                tv.setPadding(om.padLeft, om.padTop, om.padRight, om.padBottom);
+                changed = true;
+            }
+        } else if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                changed |= restoreTextNodes(vg.getChildAt(i));
+            }
+        }
+        return changed;
+    }
+
     private static void captureContext(Context ctx) {
         if (ctx != null) {
-            sysUiContextRef = new WeakReference<>(ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx);
+            sysUiContextRef = new WeakReference<>(
+                    ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx);
             TRACKER.ensureInitialized(ctx);
         }
     }
@@ -502,7 +724,8 @@ public final class AppLockNotificationHook {
                 trackRow(row);
                 boolean keepHiddenInGeneral = readSensitiveHiddenInGeneral(row);
                 XposedHelpers.callMethod(row, "setSensitive", true, keepHiddenInGeneral);
-                setPublicExpanderVisible(row, false);
+                setPublicExpanderVisible(row, !TRACKER.getConfig().notifHideExpander);
+                restyleRowPublicView(row, true);
                 FORCED_ROWS.put(row, Boolean.TRUE);
             }
 
@@ -523,6 +746,20 @@ public final class AppLockNotificationHook {
             }
         } catch (Throwable t) {
             XposedBridge.log(t);
+        }
+    }
+
+    private static void restyleRowPublicView(Object row, boolean locked) {
+        try {
+            Object publicLayout = XposedHelpers.getObjectField(row, "mPublicLayout");
+            if (publicLayout == null) {
+                return;
+            }
+            Object childObj = XposedHelpers.getObjectField(publicLayout, "mContractedChild");
+            if (childObj instanceof View) {
+                applyCardSpacing((View) childObj, locked, row);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -548,6 +785,7 @@ public final class AppLockNotificationHook {
             rows = new ArrayList<>(TRACKED_ROWS);
         }
         boolean keyguardLocked = isKeyguardLocked();
+        boolean hideExpander = TRACKER.getConfig().notifHideExpander;
         for (Object row : rows) {
             if (row == null) {
                 continue;
@@ -560,12 +798,14 @@ public final class AppLockNotificationHook {
                     XposedHelpers.callMethod(row, "setSensitive", true, keepHiddenInGeneral);
                     XposedHelpers.callMethod(row, "setHideSensitive", true, false, 0L, 0L);
                     XposedHelpers.callMethod(row, "setHideSensitiveForIntrinsicHeight", true);
-                    setPublicExpanderVisible(row, false);
+                    setPublicExpanderVisible(row, !hideExpander);
+                    restyleRowPublicView(row, true);
                 } else if (Boolean.TRUE.equals(FORCED_ROWS.remove(row)) && !keyguardLocked) {
                     XposedHelpers.callMethod(row, "setSensitive", false, false);
                     XposedHelpers.callMethod(row, "setHideSensitive", false, false, 0L, 0L);
                     XposedHelpers.callMethod(row, "setHideSensitiveForIntrinsicHeight", false);
                     setPublicExpanderVisible(row, true);
+                    restyleRowPublicView(row, false);
                 }
             } catch (Throwable ignored) {
             }

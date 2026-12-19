@@ -1,21 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.atul977.motoapplockenhancer"
-    android:versionCode="2"
-    android:versionName="1.0.1">
+    android:versionCode="3"
+    android:versionName="2.0.0">
 
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <application
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name">
+        android:label="@string/app_name"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".ConfigProvider"
+            android:authorities="com.atul977.motoapplockenhancer.config"
+            android:exported="true" />
+
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Unlocks launchable system apps in Moto App Lock and hides notification contents while the app stays locked." />
+            android:value="Enhances Moto App Lock with a ColorOS-style settings UI, system app support, relock timers, Recents blur/hide, and roomy dismissible Sensitive content notifications — zero system_server hooks." />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

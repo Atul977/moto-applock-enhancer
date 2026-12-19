@@ -1,5 +1,7 @@
 package com.atul977.motoapplockenhancer;
 
+import android.app.ActivityManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -25,19 +27,27 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Tracks Motorola App Lock enabled state, locked package lists, and live unlock status
- * inside SystemUI using direct ActivityManager binder IPC + IRemoteCallback notifications.
+ * Tracks Motorola App Lock enabled state, locked package lists, live unlock status,
+ * user configuration, foreground task switches (for relock timers / lock-on-exit),
+ * and authenticated toggle requests from SettingsActivity inside SystemUI.
  */
 final class AppLockStateTracker {
     private static final String AM_DESCRIPTOR = "android.app.IActivityManager";
     private static final String REMOTE_CB_DESCRIPTOR = "android.os.IRemoteCallback";
     private static final String SETTING_APP_LOCKER_ENABLED = "app_locker_enabled";
+    private static final String TSC_IMPL_CLASS =
+            "com.android.systemui.shared.system.TaskStackChangeListeners$Impl";
 
     // Verified against ActivityManagerService / IActivityManager$Stub$Proxy on Hello UI Android 17
     private static final int TX_GET_LOCKED_APPS = 291;
+    private static final int TX_ADD_LOCKED_APPS = 292;
+    private static final int TX_REMOVE_LOCKED_APPS = 293;
+    private static final int TX_LOCK_APP_LOCK_BY_APP = 295;
     private static final int TX_IS_UNLOCK_APP_LOCK = 297;
     private static final int TX_REGISTER_APP_LOCK_STATE = 298;
 
@@ -72,16 +82,50 @@ final class AppLockStateTracker {
 
     private final ConcurrentHashMap<Integer, Set<String>> lockedAppsByUser = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> unlockStateCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Runnable> pendingRelockRunnables = new ConcurrentHashMap<>();
 
     private volatile Context appContext;
     private volatile boolean initialized;
+    private volatile boolean taskHookInstalled;
     private volatile boolean masterEnabled;
+    private volatile AppLockConfig config = AppLockConfig.defaults();
     private volatile IBinder activityBinder;
     private volatile Binder remoteCallbackBinder;
     private volatile boolean callbackRegistered;
 
+    private volatile String activeLockedPkg;
+    private volatile int activeLockedUserId;
+
     AppLockStateTracker(Runnable onStateChangedCallback) {
         this.onStateChangedCallback = onStateChangedCallback;
+    }
+
+    AppLockConfig getConfig() {
+        return config;
+    }
+
+    void installTaskListenerHook(ClassLoader cl) {
+        if (taskHookInstalled) {
+            return;
+        }
+        Class<?> implCls = XposedHelpers.findClassIfExists(TSC_IMPL_CLASS, cl);
+        if (implCls == null) {
+            XposedBridge.log(MainHook.TAG + ": " + TSC_IMPL_CLASS + " not found");
+            return;
+        }
+        taskHookInstalled = true;
+        XposedBridge.hookAllMethods(implCls, "onTaskMovedToFront", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length == 0) {
+                    return;
+                }
+                if (param.args[0] instanceof ActivityManager.RunningTaskInfo) {
+                    handleTaskMovedToFront((ActivityManager.RunningTaskInfo) param.args[0]);
+                }
+            }
+        });
+        XposedBridge.log(MainHook.TAG + ": relock task observer hooked");
     }
 
     void ensureInitialized(Context context) {
@@ -106,6 +150,7 @@ final class AppLockStateTracker {
         updateMasterEnabled(ctx);
         registerObservers(ctx);
         bgExecutor.execute(() -> {
+            config = AppLockConfig.loadRemote(ctx);
             registerBinderCallback();
             refreshAllUsersLockedApps();
             refreshKnownUnlockStates();
@@ -131,10 +176,26 @@ final class AppLockStateTracker {
         }
 
         try {
+            ctx.getContentResolver().registerContentObserver(
+                    AppLockConfig.CONFIG_URI,
+                    false,
+                    new ContentObserver(mainHandler) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            scheduleConfigAndRefresh();
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+
+        try {
             IntentFilter filter = new IntentFilter();
             filter.addAction(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_USER_PRESENT);
             filter.addAction("android.intent.action.USER_SWITCHED");
+            filter.addAction(AppLockConfig.ACTION_CONFIG_CHANGED);
+            filter.addAction(AppLockConfig.ACTION_SET_LOCKED_APPS);
             ctx.registerReceiver(new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent intent) {
@@ -143,14 +204,143 @@ final class AppLockStateTracker {
                     }
                     String action = intent.getAction();
                     if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        cancelAllPendingRelocks();
+                        activeLockedPkg = null;
                         unlockStateCache.clear();
+                        scheduleFullRefresh();
+                    } else if (AppLockConfig.ACTION_CONFIG_CHANGED.equals(action)) {
+                        scheduleConfigAndRefresh();
+                    } else if (AppLockConfig.ACTION_SET_LOCKED_APPS.equals(action)) {
+                        handleSetLockedAppsRequest(intent);
+                    } else {
+                        scheduleFullRefresh();
                     }
-                    scheduleFullRefresh();
                 }
             }, filter, Context.RECEIVER_EXPORTED);
         } catch (Throwable t) {
             XposedBridge.log(t);
         }
+    }
+
+    private void handleSetLockedAppsRequest(Intent intent) {
+        try {
+            PendingIntent pi = intent.getParcelableExtra(
+                    AppLockConfig.EXTRA_CREATOR_PI, PendingIntent.class);
+            if (pi == null || !AppLockConfig.MODULE_PKG.equals(pi.getCreatorPackage())) {
+                XposedBridge.log(MainHook.TAG + ": rejected unauthorized setLockedApps broadcast");
+                return;
+            }
+            String pkg = intent.getStringExtra(AppLockConfig.EXTRA_PACKAGE);
+            if (pkg == null || pkg.isEmpty()) {
+                return;
+            }
+            boolean locked = intent.getBooleanExtra(AppLockConfig.EXTRA_LOCKED, false);
+            int userId = intent.getIntExtra(AppLockConfig.EXTRA_USER_ID, 0);
+            bgExecutor.execute(() -> {
+                if (locked) {
+                    callModifyLockedApps(TX_ADD_LOCKED_APPS, pkg, userId);
+                } else {
+                    cancelPendingRelock(userId, pkg);
+                    callModifyLockedApps(TX_REMOVE_LOCKED_APPS, pkg, userId);
+                }
+                refreshAllUsersLockedApps();
+                refreshKnownUnlockStates();
+                notifyChangedOnMain();
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+    }
+
+    private void handleTaskMovedToFront(ActivityManager.RunningTaskInfo info) {
+        if (!masterEnabled || info == null) {
+            return;
+        }
+        String pkg = null;
+        if (info.topActivity != null) {
+            pkg = info.topActivity.getPackageName();
+        } else if (info.baseActivity != null) {
+            pkg = info.baseActivity.getPackageName();
+        }
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        // Ignore Moto's own App Lock prompt & SystemUI overlays during unlock flow.
+        if ("com.motorola.motosecurecore".equals(pkg)
+                || "com.android.systemui".equals(pkg)
+                || "android".equals(pkg)) {
+            return;
+        }
+        int userId = 0;
+        try {
+            userId = XposedHelpers.getIntField(info, "userId");
+        } catch (Throwable ignored) {
+        }
+        final int normalizedUserId = userId < 0 ? 0 : userId;
+
+        String prevPkg = activeLockedPkg;
+        int prevUserId = activeLockedUserId;
+
+        if (isLockedPackage(pkg, normalizedUserId)) {
+            cancelPendingRelock(normalizedUserId, pkg);
+            activeLockedPkg = pkg;
+            activeLockedUserId = normalizedUserId;
+        } else {
+            activeLockedPkg = null;
+        }
+
+        if (prevPkg != null && !(prevPkg.equals(pkg) && prevUserId == normalizedUserId)) {
+            scheduleRelockForApp(prevUserId, prevPkg);
+        }
+    }
+
+    private void scheduleRelockForApp(int userId, String pkg) {
+        long delayMs = config.getRelockDelayMs();
+        if (delayMs < 0L) {
+            return; // RELOCK_SCREEN_OFF: keep Moto's native behavior
+        }
+        cancelPendingRelock(userId, pkg);
+        if (delayMs == 0L) {
+            bgExecutor.execute(() -> {
+                if (masterEnabled && isLockedPackage(pkg, userId)) {
+                    callLockAppLockByApp(userId, pkg);
+                    unlockStateCache.put(cacheKey(userId, pkg), Boolean.FALSE);
+                    notifyChangedOnMain();
+                }
+            });
+            return;
+        }
+        String key = cacheKey(userId, pkg);
+        Runnable task = () -> {
+            pendingRelockRunnables.remove(key);
+            // Don't re-lock if the user switched back before timer fired.
+            if (pkg.equals(activeLockedPkg) && userId == activeLockedUserId) {
+                return;
+            }
+            bgExecutor.execute(() -> {
+                if (masterEnabled && isLockedPackage(pkg, userId)) {
+                    callLockAppLockByApp(userId, pkg);
+                    unlockStateCache.put(key, Boolean.FALSE);
+                    notifyChangedOnMain();
+                }
+            });
+        };
+        pendingRelockRunnables.put(key, task);
+        mainHandler.postDelayed(task, delayMs);
+    }
+
+    private void cancelPendingRelock(int userId, String pkg) {
+        Runnable r = pendingRelockRunnables.remove(cacheKey(userId, pkg));
+        if (r != null) {
+            mainHandler.removeCallbacks(r);
+        }
+    }
+
+    private void cancelAllPendingRelocks() {
+        for (Runnable r : pendingRelockRunnables.values()) {
+            mainHandler.removeCallbacks(r);
+        }
+        pendingRelockRunnables.clear();
     }
 
     private void registerBinderCallback() {
@@ -191,6 +381,25 @@ final class AppLockStateTracker {
             reply.recycle();
             data.recycle();
         }
+    }
+
+    private void scheduleConfigAndRefresh() {
+        bgExecutor.execute(() -> {
+            Context ctx = appContext;
+            if (ctx != null) {
+                config = AppLockConfig.loadRemote(ctx);
+                updateMasterEnabled(ctx);
+            }
+            if (config.getRelockDelayMs() < 0L) {
+                cancelAllPendingRelocks();
+            }
+            if (!callbackRegistered) {
+                registerBinderCallback();
+            }
+            refreshAllUsersLockedApps();
+            refreshKnownUnlockStates();
+            notifyChangedOnMain();
+        });
     }
 
     private void scheduleFullRefresh() {
@@ -256,15 +465,28 @@ final class AppLockStateTracker {
         }
     }
 
+    boolean isLockedPackage(String packageName, int userId) {
+        if (!masterEnabled || packageName == null || packageName.isEmpty()) {
+            return false;
+        }
+        int normalized = userId < 0 ? 0 : userId;
+        Set<String> locked = lockedAppsByUser.get(normalized);
+        if (locked == null) {
+            locked = queryLockedApps(normalized);
+            lockedAppsByUser.put(normalized, locked);
+        }
+        return locked.contains(packageName);
+    }
+
     boolean shouldRedact(StatusBarNotification sbn) {
-        if (!masterEnabled || sbn == null) {
+        if (!masterEnabled || !config.hideNotifications || sbn == null) {
             return false;
         }
         return shouldRedactPackage(sbn.getPackageName(), extractUserId(sbn));
     }
 
     boolean shouldRedactPackage(String packageName, int userId) {
-        if (!masterEnabled || packageName == null || packageName.isEmpty()) {
+        if (!masterEnabled || !config.hideNotifications || packageName == null || packageName.isEmpty()) {
             return false;
         }
         if ("com.android.systemui".equals(packageName)
@@ -273,12 +495,7 @@ final class AppLockStateTracker {
             return false;
         }
         int normalizedUserId = userId < 0 ? 0 : userId;
-        Set<String> locked = lockedAppsByUser.get(normalizedUserId);
-        if (locked == null) {
-            locked = queryLockedApps(normalizedUserId);
-            lockedAppsByUser.put(normalizedUserId, locked);
-        }
-        if (!locked.contains(packageName)) {
+        if (!isLockedPackage(packageName, normalizedUserId)) {
             return false;
         }
         String key = cacheKey(normalizedUserId, packageName);
@@ -374,6 +591,48 @@ final class AppLockStateTracker {
             return reply.readBoolean();
         } catch (Throwable t) {
             return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void callLockAppLockByApp(int userId, String packageName) {
+        IBinder am = getActivityBinder();
+        if (am == null) {
+            return;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(AM_DESCRIPTOR);
+            data.writeInt(userId);
+            data.writeString(packageName);
+            am.transact(TX_LOCK_APP_LOCK_BY_APP, data, reply, 0);
+            reply.readException();
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + ": lockAppLockByApp failed: " + t.getMessage());
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void callModifyLockedApps(int txCode, String pkg, int userId) {
+        IBinder am = getActivityBinder();
+        if (am == null) {
+            return;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(AM_DESCRIPTOR);
+            data.writeStringList(Collections.singletonList(pkg));
+            data.writeInt(userId);
+            am.transact(txCode, data, reply, 0);
+            reply.readException();
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + ": modifyLockedApps(" + txCode + ") failed: " + t.getMessage());
         } finally {
             reply.recycle();
             data.recycle();
